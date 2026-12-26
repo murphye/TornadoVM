@@ -165,6 +165,11 @@ final class CuBlasLtNativeLib {
         throw new IllegalStateException(t);
     }
 
+    /** Whether cuBLASLt is installed and its core entry points were resolved. */
+    static boolean isAvailable() {
+        return LT_CREATE != null && MATMUL != null;
+    }
+
     static long ltCreate() {
         if (LT_CREATE == null) {
             return 0;
