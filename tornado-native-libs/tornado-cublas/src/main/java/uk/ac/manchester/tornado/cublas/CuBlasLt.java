@@ -83,6 +83,38 @@ public final class CuBlasLt {
     }
 
     /**
+     * Mixed-precision FP16-to-FP32 matmul via {@code cublasLtMatmul}: FP16 inputs, FP32 output,
+     * FP32 Tensor Core accumulation. Avoids FP16 output overflow (&gt; 65,504) and skips a separate
+     * FP16-to-FP32 widening pass when downstream kernels consume FP32.
+     */
+    public static LibraryTaskDescriptor ltMatmulFP16ToFP32(int transa, int transb, int m, int n, int k, //
+            float alpha, HalfFloatArray matrixA, int lda, HalfFloatArray matrixB, int ldb, //
+            float beta, FloatArray matrixC, int ldc) {
+        return new LibraryTaskDescriptor() //
+                .withLibrary(LIBRARY_NAME) //
+                .withFunction("ltMatmulFP16ToFP32") //
+                .withParameters(new Object[] { transa, transb, m, n, k, alpha, matrixA, lda, matrixB, ldb, beta, matrixC, ldc }) //
+                .withAccess(readOnlyExcept(13, 11, beta));
+    }
+
+    /**
+     * {@link #ltMatmulFP16ToFP32} writing its {@code m x n} result starting at element
+     * {@code offsetC} of {@code matrixC}, matching {@link CuBlas#cublasGemmExFP16FP32At}.
+     */
+    public static LibraryTaskDescriptor ltMatmulFP16ToFP32At(int transa, int transb, int m, int n, int k, //
+            float alpha, HalfFloatArray matrixA, int lda, HalfFloatArray matrixB, int ldb, //
+            float beta, FloatArray matrixC, int ldc, int offsetC) {
+        checkOutputBlock(m, n, matrixC.getSize(), ldc, offsetC);
+        Access[] accesses = readOnlyExcept(14, 11, beta);
+        accesses[11] = Access.READ_WRITE;
+        return new LibraryTaskDescriptor() //
+                .withLibrary(LIBRARY_NAME) //
+                .withFunction("ltMatmulFP16ToFP32At") //
+                .withParameters(new Object[] { transa, transb, m, n, k, alpha, matrixA, lda, matrixB, ldb, beta, matrixC, ldc, offsetC }) //
+                .withAccess(accesses);
+    }
+
+    /**
      * FP8 matmul on the GPU's FP8 tensor cores: C = alpha * op(A) * op(B) + beta * C, with A and B
      * in 8-bit E4M3 (one byte per element, held in a {@link ByteArray}) and C in FP16. Compute and
      * scale are FP32. This is the hardware FP8 path (Ada sm_89 / Hopper) via cuBLASLt - the FP8
@@ -99,6 +131,54 @@ public final class CuBlasLt {
                 .withFunction("ltMatmulFP8") //
                 .withParameters(new Object[] { transa, transb, m, n, k, alpha, matrixA, lda, matrixB, ldb, beta, matrixC, ldc }) //
                 .withAccess(readOnlyExcept(13, 11, beta));
+    }
+
+    /**
+     * Mixed-precision FP8-to-FP32 matmul on the GPU's FP8 tensor/matrix cores: A and B in OCP
+     * 8-bit E4M3 ({@link ByteArray}), C in FP32 ({@link FloatArray}), FP32 accumulation. Requires
+     * the {@code TN} form and 16-byte-aligned leading dimensions as in {@link #ltMatmulFP8}.
+     */
+    public static LibraryTaskDescriptor ltMatmulFP8ToFP32(int transa, int transb, int m, int n, int k, //
+            float alpha, ByteArray matrixA, int lda, ByteArray matrixB, int ldb, //
+            float beta, FloatArray matrixC, int ldc) {
+        return new LibraryTaskDescriptor() //
+                .withLibrary(LIBRARY_NAME) //
+                .withFunction("ltMatmulFP8ToFP32") //
+                .withParameters(new Object[] { transa, transb, m, n, k, alpha, matrixA, lda, matrixB, ldb, beta, matrixC, ldc }) //
+                .withAccess(readOnlyExcept(13, 11, beta));
+    }
+
+    /**
+     * {@link #ltMatmulFP8ToFP32} writing its {@code m x n} result starting at element
+     * {@code offsetC} of {@code matrixC}.
+     */
+    public static LibraryTaskDescriptor ltMatmulFP8ToFP32At(int transa, int transb, int m, int n, int k, //
+            float alpha, ByteArray matrixA, int lda, ByteArray matrixB, int ldb, //
+            float beta, FloatArray matrixC, int ldc, int offsetC) {
+        checkOutputBlock(m, n, matrixC.getSize(), ldc, offsetC);
+        Access[] accesses = readOnlyExcept(14, 11, beta);
+        accesses[11] = Access.READ_WRITE;
+        return new LibraryTaskDescriptor() //
+                .withLibrary(LIBRARY_NAME) //
+                .withFunction("ltMatmulFP8ToFP32At") //
+                .withParameters(new Object[] { transa, transb, m, n, k, alpha, matrixA, lda, matrixB, ldb, beta, matrixC, ldc, offsetC }) //
+                .withAccess(accesses);
+    }
+
+    private static void checkOutputBlock(int m, int n, long size, int ldc, int offsetC) {
+        if (offsetC < 0) {
+            throw new IllegalArgumentException("offsetC must not be negative: " + offsetC);
+        }
+        if (m <= 0 || n <= 0) {
+            return;
+        }
+        if (ldc < m) {
+            throw new IllegalArgumentException("ldc (" + ldc + ") must be at least m (" + m + ")");
+        }
+        long end = offsetC + (long) (n - 1) * ldc + m;
+        if (end > size) {
+            throw new IllegalArgumentException("Output block [" + offsetC + ", " + end + ") does not fit in C of " + size + " elements");
+        }
     }
 
     /**

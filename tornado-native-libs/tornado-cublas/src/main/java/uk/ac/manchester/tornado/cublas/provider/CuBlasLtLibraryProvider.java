@@ -58,15 +58,24 @@ public final class CuBlasLtLibraryProvider implements TornadoLibraryProvider {
         }
     }
 
-    private record LtCall(CudaDataType inputType, CudaDataType outputType, CuBlasLtEpilogue epilogue, boolean hasBias, CublasComputeType computeType) {
+    private record LtCall(CudaDataType inputType, CudaDataType outputType, CuBlasLtEpilogue epilogue, boolean hasBias, CublasComputeType computeType, int outputOffsetArg) {
 
         private LtCall(CudaDataType inputType, CudaDataType outputType, CuBlasLtEpilogue epilogue, boolean hasBias) {
-            this(inputType, outputType, epilogue, hasBias, CublasComputeType.CUBLAS_COMPUTE_32F);
+            this(inputType, outputType, epilogue, hasBias, CublasComputeType.CUBLAS_COMPUTE_32F, -1);
+        }
+
+        private LtCall(CudaDataType inputType, CudaDataType outputType, CuBlasLtEpilogue epilogue, boolean hasBias, CublasComputeType computeType) {
+            this(inputType, outputType, epilogue, hasBias, computeType, -1);
+        }
+
+        private LtCall(CudaDataType inputType, CudaDataType outputType, CuBlasLtEpilogue epilogue, int outputOffsetArg) {
+            this(inputType, outputType, epilogue, false, CublasComputeType.CUBLAS_COMPUTE_32F, outputOffsetArg);
         }
     }
 
     private static final CudaDataType F32 = CudaDataType.CUDA_R_32F;
     private static final CudaDataType F16 = CudaDataType.CUDA_R_16F;
+    private static final CudaDataType FP8_E4M3 = CudaDataType.CUDA_R_8F_E4M3;
     private static final CublasComputeType TF32 = CublasComputeType.CUBLAS_COMPUTE_32F_FAST_TF32;
 
     /**
@@ -76,7 +85,11 @@ public final class CuBlasLtLibraryProvider implements TornadoLibraryProvider {
     private static final Map<String, LtCall> FUNCTIONS = Map.ofEntries(//
             Map.entry("ltMatmulFP32", new LtCall(F32, F32, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_DEFAULT, false)), //
             Map.entry("ltMatmulFP16", new LtCall(F16, F16, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_DEFAULT, false)), //
-            Map.entry("ltMatmulFP8", new LtCall(CudaDataType.CUDA_R_8F_E4M3, F16, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_DEFAULT, false)), //
+            Map.entry("ltMatmulFP16ToFP32", new LtCall(F16, F32, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_DEFAULT, false)), //
+            Map.entry("ltMatmulFP16ToFP32At", new LtCall(F16, F32, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_DEFAULT, 13)), //
+            Map.entry("ltMatmulFP8", new LtCall(FP8_E4M3, F16, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_DEFAULT, false)), //
+            Map.entry("ltMatmulFP8ToFP32", new LtCall(FP8_E4M3, F32, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_DEFAULT, false)), //
+            Map.entry("ltMatmulFP8ToFP32At", new LtCall(FP8_E4M3, F32, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_DEFAULT, 13)), //
             Map.entry("ltMatmulBiasFP16", new LtCall(F16, F16, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_BIAS, true)), //
             Map.entry("ltMatmulGeluBiasFP16", new LtCall(F16, F16, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_GELU_BIAS, true)), //
             Map.entry("ltMatmulReluFP16", new LtCall(F16, F16, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_RELU, false)), //
@@ -89,6 +102,32 @@ public final class CuBlasLtLibraryProvider implements TornadoLibraryProvider {
             Map.entry("ltMatmulBiasTF32", new LtCall(F32, F32, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_BIAS, true, TF32)), //
             Map.entry("ltMatmulGeluBiasTF32", new LtCall(F32, F32, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_GELU_BIAS, true, TF32)), //
             Map.entry("ltMatmulReluBiasTF32", new LtCall(F32, F32, CuBlasLtEpilogue.CUBLASLT_EPILOGUE_RELU_BIAS, true, TF32)));
+
+    /** Whether cuBLASLt and cuBLAS (whose bindings allocate the workspace) can be reached on this host. */
+    public static boolean isAvailable() {
+        return CuBlasLtNativeLib.isAvailable() && CuBlasLibraryProvider.isAvailable();
+    }
+
+    /**
+     * Probes whether the active CUDA device and installed cuBLASLt library support hardware OCP
+     * E4M3 FP8 matmul. Returns {@code false} when cuBLASLt is absent or no FP8 heuristic exists.
+     */
+    public static boolean supportsFP8() {
+        if (!isAvailable()) {
+            return false;
+        }
+        long handle = 0;
+        try {
+            handle = CuBlasLtNativeLib.ltCreate();
+            return handle != 0 && hasFP8Support(handle);
+        } catch (RuntimeException e) {
+            return false;
+        } finally {
+            if (handle != 0) {
+                CuBlasLtNativeLib.ltDestroy(handle);
+            }
+        }
+    }
 
     @Override
     public String libraryName() {
@@ -145,8 +184,12 @@ public final class CuBlasLtLibraryProvider implements TornadoLibraryProvider {
      * was at fault and must still be reported as an error.</p>
      */
     private static boolean hasFP8Support(CuBlasLtContext context) {
+        return hasFP8Support(context.handle);
+    }
+
+    private static boolean hasFP8Support(long handle) {
         final int dim = 16;
-        long probe = CuBlasLtNativeLib.ltCreatePlan(context.handle, //
+        long probe = CuBlasLtNativeLib.ltCreatePlan(handle, //
                 CuBlasOperation.CUBLAS_OP_T.operation(), CuBlasOperation.CUBLAS_OP_N.operation(), //
                 dim, dim, dim, dim, dim, dim, //
                 CudaDataType.CUDA_R_8F_E4M3.value(), CudaDataType.CUDA_R_8F_E4M3.value(), CudaDataType.CUDA_R_16F.value(), //
@@ -157,6 +200,18 @@ public final class CuBlasLtLibraryProvider implements TornadoLibraryProvider {
         }
         CuBlasLtNativeLib.ltDestroyPlan(probe);
         return true;
+    }
+
+    private static long outputOffsetBytes(LibraryInvocation invocation, CudaDataType outputType, int offsetArg) {
+        if (offsetArg < 0) {
+            return 0L;
+        }
+        long bytes = switch (outputType) {
+            case CUDA_R_32F -> Float.BYTES;
+            case CUDA_R_16F, CUDA_R_16BF -> Short.BYTES;
+            default -> throw new IllegalArgumentException("Unsupported cuBLASLt output type: " + outputType);
+        };
+        return (int) invocation.getArg(offsetArg) * bytes;
     }
 
     /**
@@ -197,9 +252,10 @@ public final class CuBlasLtLibraryProvider implements TornadoLibraryProvider {
         // created this context: follow it, or the call runs on another thread's stream, unordered
         // with the kernels that produce its inputs.
         long stream = ((TornadoNativeStreamSupport) invocation.getDevice()).getNativeStream(invocation.getExecutionPlanId());
+        long outputPtr = invocation.getDevicePointer(11) + outputOffsetBytes(invocation, call.outputType(), call.outputOffsetArg());
         int status = CuBlasLtNativeLib.ltExecutePlan(context.handle, plan, stream, alpha, //
                 invocation.getDevicePointer(6), invocation.getDevicePointer(8), beta, //
-                invocation.getDevicePointer(11), biasPtr, context.workspacePtr, WORKSPACE_BYTES);
+                outputPtr, biasPtr, context.workspacePtr, WORKSPACE_BYTES);
         CuBlasNativeLib.checkStatus(status, functionName);
     }
 
